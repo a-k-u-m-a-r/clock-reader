@@ -35,8 +35,29 @@ BAUD = 115200
 KNOWN_VIDS = {0x1A86: "CH340", 0x303A: "Espressif USB", 0x10C4: "CP210x", 0x0403: "FTDI"}
 
 
+_log_file = None  # set by --log; needed under pythonw.exe, which has no console
+
+
+def open_log(path, max_bytes=1_000_000):
+    """Append to a log file, keeping one old copy once it passes max_bytes."""
+    global _log_file
+    import os
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    try:
+        if os.path.getsize(path) > max_bytes:
+            os.replace(path, path + ".old")
+    except OSError:
+        pass
+    _log_file = open(path, "a", encoding="utf-8", buffering=1)
+
+
 def log(msg):
-    print(f"{dt.datetime.now():%H:%M:%S} {msg}", flush=True)
+    line = f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {msg}"
+    if _log_file:
+        _log_file.write(line + "\n")
+        _log_file.flush()
+    elif sys.stdout:  # None under pythonw.exe
+        print(line, flush=True)
 
 
 def utc_offset_seconds():
@@ -62,9 +83,19 @@ class StatsCollector:
         psutil.cpu_percent(None)  # prime the counter
         self.last_net = self._net_bytes()
         self.last_t = time.monotonic()
+        self.nvidia_temp = None  # filled in by _gpu_nvidia (one nvidia-smi call for both)
         self.gpu_method = self._pick_gpu_method()
         from r2clock_temps import TempReader
         self.temps = TempReader()
+        if self.gpu_method == self._gpu_nvidia:
+            self.temps.nvidia = False  # we already have the temperature from _gpu_nvidia
+        self.winprocs = None
+        if sys.platform == "win32":
+            try:
+                from r2clock_winprocs import WinProcessSampler
+                self.winprocs = WinProcessSampler()
+            except Exception:
+                self.winprocs = None  # fall back to psutil (slower)
 
     def _net_bytes(self):
         rx = tx = 0
@@ -86,10 +117,19 @@ class StatsCollector:
         return max(vals) if vals else None
 
     def _gpu_nvidia(self):
-        out = self._run(["nvidia-smi", "--query-gpu=utilization.gpu",
+        out = self._run(["nvidia-smi", "--query-gpu=utilization.gpu,temperature.gpu",
                          "--format=csv,noheader,nounits"])
-        vals = [float(v) for v in out.split() if v.strip().replace(".", "").isdigit()]
-        return max(vals) if vals else None
+        util, temp = [], []
+        for row in out.splitlines():  # one "util, temp" row per GPU
+            parts = [p.strip() for p in row.split(",")]
+            if len(parts) >= 2:
+                for vals, p in ((util, parts[0]), (temp, parts[1])):
+                    try:
+                        vals.append(float(p))
+                    except ValueError:
+                        pass
+        self.nvidia_temp = max(temp) if temp else None
+        return max(util) if util else None
 
     def _gpu_sysfs(self):
         vals = []
@@ -131,6 +171,8 @@ class StatsCollector:
                 gpu = -1
         mem = self.psutil.virtual_memory()
         cpu_t, gpu_t = self.temps.read()
+        if gpu_t is None:
+            gpu_t = self.nvidia_temp
         return (self.psutil.cpu_percent(None), gpu, mem.percent,
                 (mem.total - mem.available) / 1e9, mem.total / 1e9, down, up,
                 cpu_t if cpu_t is not None else -1, gpu_t if gpu_t is not None else -1)
@@ -138,6 +180,11 @@ class StatsCollector:
     def top_processes(self, n=3):
         """Top n apps by CPU, with processes of the same name added together.
         CPU % is per core, like Activity Monitor (can exceed 100)."""
+        if self.winprocs:
+            try:
+                return self.winprocs.top(n)
+            except Exception:
+                self.winprocs = None  # fall back to psutil from now on
         totals = {}
         for p in self.psutil.process_iter(["name", "cpu_percent", "memory_info"]):
             if p.pid == 0:  # Windows "System Idle Process"
@@ -299,7 +346,12 @@ def main():
     ap.add_argument("--stats-interval", type=float, default=2.0,
                     help="seconds between stats updates (default 2)")
     ap.add_argument("-v", "--verbose", action="store_true", help="print all device output")
+    ap.add_argument("--log", metavar="FILE", help="write the log to FILE instead of the console")
     args = ap.parse_args()
+
+    if args.log:
+        open_log(args.log)
+        log(f"r2clock_sync starting (python {sys.version.split()[0]}, {sys.platform})")
 
     args.name = ascii_name(args.name or computer_name())
 
@@ -335,6 +387,8 @@ def main():
                     return  # --once finished
             except (serial.SerialException, OSError) as e:
                 log(f"disconnected ({e.__class__.__name__}); retrying")
+            except Exception as e:  # keep the background service alive on odd errors
+                log(f"error: {e!r}; reconnecting")
         if deadline and time.monotonic() > deadline:
             sys.exit("no clock found")
         time.sleep(2)
@@ -345,3 +399,11 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         pass
+    except SystemExit as e:
+        if isinstance(e.code, str) and _log_file:
+            log(e.code)
+        raise
+    except Exception:
+        import traceback
+        log("crashed:\n" + traceback.format_exc())
+        sys.exit(1)

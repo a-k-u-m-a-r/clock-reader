@@ -53,10 +53,32 @@ host/macos/install_agent.sh --uninstall
 ```
 Log: `~/Library/Logs/r2clock_sync.log`
 
-### Linux / Windows
+### Start it automatically on Windows
 
-- **Linux:** add yourself to the serial group (`sudo usermod -aG dialout $USER`, or `uucp` on Arch), then log out and back in. Use a systemd user service or cron `@reboot` to run it at login.
-- **Windows:** install the CH340 driver if the board doesn't show up as a COM port. Run `py host\r2clock_sync.py`, which auto-detects the port, or pass `--port COM5`. Use Task Scheduler ("At log on") to run it at login.
+Install Python 3.7+ from python.org (the Microsoft Store build can't run at boot). If the board doesn't show up as a COM port, install the CH340 driver. Then double-click `host\windows\install_task.cmd`, or from PowerShell:
+
+```powershell
+host\windows\install_task.cmd                 # start at boot (one UAC prompt)
+host\windows\install_task.cmd --24h           # extra args go to r2clock_sync.py
+host\windows\install_task.cmd -Mode Logon     # start when you log in instead
+host\windows\install_task.cmd -Uninstall
+```
+
+This builds a private Python environment in `host\.venv` (pyserial + psutil). It then registers the Task Scheduler task **R2Clock Sync**, which runs the script with `pythonw.exe`, so no window appears.
+
+- **Startup mode** (default) runs as SYSTEM when Windows boots, before anyone logs in. Log: `C:\ProgramData\R2Clock
+2clock_sync.log`
+- **Logon mode** runs as you after you log in. Log: `%LOCALAPPDATA%\R2Clock
+2clock_sync.log`. Use this if you want the dial's volume keys: a SYSTEM task can't send them to your desktop.
+
+Re-run the installer after moving the repo folder. Manage the task in Task Scheduler, or with `Start-ScheduledTask "R2Clock Sync"` / `Stop-ScheduledTask "R2Clock Sync"`. Stop it before flashing firmware or opening the Serial Monitor, because it holds the COM port.
+
+To run it by hand: `host\.venv\Scripts\python.exe host
+2clock_sync.py` (or `--port COM5`).
+
+### Linux
+
+Add yourself to the serial group (`sudo usermod -aG dialout $USER`, or `uucp` on Arch), then log out and back in. Use a systemd user service or cron `@reboot` to run it at login.
 
 ## Configuration (`firmware/R2Clock/config.h`)
 
@@ -74,7 +96,7 @@ Log: `~/Library/Logs/r2clock_sync.log`
   - *Top processes:* the 3 busiest apps by CPU (same-name processes added together; 100% = one core), with memory.
 - **Side dial** controls the computer's volume: up/down (hold to repeat), press = mute. Turn this off with `--no-volume`.
 
-Temperature sources: Apple Silicon Macs via IOKit sensors (no sudo); Linux via `psutil`; NVIDIA GPUs via `nvidia-smi`. CPU temperature on Windows shows `--`. Info screens need `pip install psutil`.
+Temperature sources: Apple Silicon Macs via IOKit sensors (no sudo); Linux via `psutil`; NVIDIA GPUs via `nvidia-smi`. Windows CPU temperature needs [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases) running with **Options → Remote Web Server → Run** (and *Run On Windows Startup*). The sync script reads `http://localhost:8085/data.json`; without it, CPU temperature shows `--`. Info screens need `pip install psutil`.
 
 ## Serial protocol
 

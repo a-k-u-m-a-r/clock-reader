@@ -3,7 +3,8 @@
 - macOS (Apple Silicon): IOKit HID temperature sensors, via ctypes.
 - Linux: psutil.sensors_temperatures() (coretemp, k10temp, amdgpu, ...).
 - NVIDIA GPUs (Windows/Linux): nvidia-smi.
-- Windows CPU temperature has no reliable non-admin source, so it is None.
+- Windows: LibreHardwareMonitor's local web server (port 8085), if it is running;
+  otherwise CPU temperature is None.
 """
 import re
 import shutil
@@ -20,6 +21,7 @@ class TempReader:
             except Exception:
                 self.mac = None
         self.nvidia = sys.platform != "darwin" and shutil.which("nvidia-smi") is not None
+        self.lhm = _LibreHardwareMonitor() if sys.platform == "win32" else None
 
     def read(self):
         """Returns (cpu_c, gpu_c); either may be None."""
@@ -29,11 +31,74 @@ class TempReader:
                 cpu, gpu = self.mac.read()
             elif sys.platform.startswith("linux"):
                 cpu, gpu = _linux_temps()
+            elif self.lhm:
+                cpu, gpu = self.lhm.read()
         except Exception:
             pass
         if gpu is None and self.nvidia:
             gpu = _nvidia_temp()
         return cpu, gpu
+
+
+class _LibreHardwareMonitor:
+    """Windows: reads LibreHardwareMonitor's web server (Options > Remote Web Server > Run),
+    which serves its sensor tree at http://localhost:8085/data.json. LHM loads the
+    kernel driver needed for CPU sensors; this only reads its numbers."""
+
+    URL = "http://127.0.0.1:8085/data.json"
+    RETRY_S = 30  # when LHM isn't running, don't knock on every stats update
+    CPU_PREFERRED = ("Core (Tctl/Tdie)", "CPU Package", "Core (Tdie)", "Core (Tctl)", "Core Max")
+    GPU_PREFERRED = ("GPU Core", "GPU Temperature")
+
+    def __init__(self):
+        self.next_try = 0.0
+
+    def read(self):
+        import json
+        import time
+        import urllib.request
+        if time.monotonic() < self.next_try:
+            return None, None
+        try:
+            with urllib.request.urlopen(self.URL, timeout=0.5) as r:
+                tree = json.load(r)
+        except Exception:
+            self.next_try = time.monotonic() + self.RETRY_S
+            return None, None
+        cpu, gpu = {}, {}
+        self._walk(tree, None, cpu, gpu)
+        return self._pick(cpu, self.CPU_PREFERRED), self._pick(gpu, self.GPU_PREFERRED)
+
+    def _walk(self, node, kind, cpu, gpu):
+        sid = node.get("SensorId") or ""
+        img = (node.get("ImageURL") or "").lower()
+        if "cpu" in img or sid.startswith(("/amdcpu", "/intelcpu")):
+            kind = "cpu"
+        elif "nvidia" in img or "ati" in img or "gpu" in img or sid.startswith("/gpu"):
+            kind = "gpu"
+        is_temp = node.get("Type") == "Temperature" or "/temperature/" in sid
+        if kind and is_temp and not node.get("Children"):
+            v = self._value(node)
+            if v is not None:
+                (cpu if kind == "cpu" else gpu)[node.get("Text", "")] = v
+        for child in node.get("Children") or []:
+            self._walk(child, kind, cpu, gpu)
+
+    @staticmethod
+    def _value(node):
+        raw = node.get("RawValue")
+        if isinstance(raw, (int, float)):
+            return float(raw)
+        m = re.search(r"-?\d+(?:[.,]\d+)?", str(node.get("Value", "")))
+        return float(m.group().replace(",", ".")) if m else None
+
+    @staticmethod
+    def _pick(temps, preferred):
+        temps = {k: v for k, v in temps.items() if 0 < v < 150}
+        for name in preferred:
+            if name in temps:
+                return temps[name]
+        return max(temps.values()) if temps else None
 
 
 def _linux_temps():
