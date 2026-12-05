@@ -200,11 +200,25 @@ def computer_name():
     return "Linux"
 
 
+def os_tag():
+    """The OS sent on the "O" line, so the clock can show an Apple or Windows logo."""
+    if sys.platform == "darwin":
+        return "mac"
+    if sys.platform == "win32":
+        return "windows"
+    return "linux"
+
+
+def identity_lines(args):
+    """Which computer the clock is on: its name and OS (also a heartbeat)."""
+    return f"N {args.name}\nO {os_tag()}\n"
+
+
 def send_time(s, args, echo=0):
     epoch_ms = time.time_ns() // 1_000_000
     fmt = 12 if args.twelve_hour else 24
     lines = f"T {epoch_ms} {utc_offset_seconds()} {echo} {fmt} {args.interval}\n"
-    lines += f"N {args.name}\n"
+    lines += identity_lines(args)
     s.write(lines.encode("ascii"))
     s.flush()
 
@@ -223,7 +237,7 @@ def run_session(s, args, collector):
             last_stats = time.monotonic()
         if time.monotonic() - last_heartbeat >= HEARTBEAT_S:
             # Tells the clock which computer it's on (and that it's still connected).
-            s.write(f"N {args.name}\n".encode("ascii"))
+            s.write(identity_lines(args).encode("ascii"))
             s.flush()
             last_heartbeat = time.monotonic()
         raw = s.readline()

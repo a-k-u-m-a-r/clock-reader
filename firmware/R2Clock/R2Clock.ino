@@ -14,6 +14,7 @@
 //                   P <rank 0-2> <cpu%|-1> <mem_mb> <name...>   top processes
 //                   V <level 0-100> <muted 0|1>   volume changed: shown for a few seconds
 //                   N <computer name>             shown on the clock screen (sent every 5 s)
+//                   O <mac|windows|linux>         computer's OS: Apple/Windows logo next to the time
 //                   PING   (the device replies R2CLOCK PONG)
 //                   FULL   (forces a full refresh)
 //   device -> host  R2CLOCK KEY <name>             button press; the host turns
@@ -52,6 +53,10 @@ static char hostName[32] = "";  // computer we sync with (from the "N" line)
 static const uint32_t HOST_TIMEOUT_MS = 12000;
 static uint32_t hostSeenMs = 0;
 static bool hostConnected = false;
+
+// The computer's OS (from the "O" line), shown as a logo beside the time.
+enum HostOs { OS_UNKNOWN, OS_MAC, OS_WINDOWS, OS_LINUX };
+static int hostOs = OS_UNKNOWN;
 
 static uint32_t lastRequestMs = 0;
 static bool requestPending = false;
@@ -157,12 +162,63 @@ static void drawDigit(int x, int y, int w, int h, uint8_t segs) {
   if (segs & 0x04) vseg(R, M + g, B - g, t);  // c
 }
 
-// ampm == nullptr: 24-hour layout, centred. Otherwise the digits are a bit
-// narrower and shifted left to make room for "AM"/"PM" on the right.
-static void drawBigTime(const uint8_t segs[4], const char *ampm = nullptr) {
+// Apple logo, w pixels wide and about 1.15 w tall, top-left at (x, y).
+// Drawn from circles and ellipses: two ellipses for the body, a notch at the
+// top and bottom, a bite on the right, and a leaf made from two overlapping circles.
+static void drawAppleLogo(int x, int y, int w) {
+  auto circ = [](float u, float v, float cx, float cy, float r) {
+    return (u - cx) * (u - cx) + (v - cy) * (v - cy) <= r * r;
+  };
+  auto ell = [](float u, float v, float cx, float cy, float rx, float ry) {
+    float a = (u - cx) / rx, b = (v - cy) / ry;
+    return a * a + b * b <= 1;
+  };
+  int h = w * 6 / 5;
+  for (int py = 0; py < h; py++) {
+    float v = (py + 0.5f) / w;  // 0 at the top, in units of the width
+    for (int px = 0; px < w; px++) {
+      float u = (px + 0.5f) / w - 0.5f;  // -0.5 .. 0.5, 0 = centre
+      bool body = (ell(u, v, -0.19f, 0.72f, 0.31f, 0.42f) || ell(u, v, 0.19f, 0.72f, 0.31f, 0.42f)) &&
+                  !circ(u, v, 0, 0.26f, 0.10f) && !circ(u, v, 0, 1.22f, 0.10f) &&
+                  !circ(u, v, 0.50f, 0.56f, 0.17f);  // bite
+      bool leaf = circ(u, v, 0.218f, 0.244f, 0.225f) && circ(u, v, -0.018f, 0.076f, 0.225f);
+      if (body || leaf) canvas.drawPixel(x + px, y + py, INK);
+    }
+  }
+}
+
+// Windows logo: four squares in a 2x2 grid, s pixels square, top-left at (x, y).
+static void drawWindowsLogo(int x, int y, int s) {
+  const int g = 2, q = (s - g) / 2;
+  canvas.fillRect(x, y, q, q, INK);
+  canvas.fillRect(x + q + g, y, q, q, INK);
+  canvas.fillRect(x, y + q + g, q, q, INK);
+  canvas.fillRect(x + q + g, y + q + g, q, q, INK);
+}
+
+// OS logo centred on (cx, cy). Returns false if there is none to draw.
+static bool drawOsLogo(int os, int cx, int cy) {
+  if (os == OS_MAC) {
+    const int w = 30;
+    drawAppleLogo(cx - w / 2, cy - w * 6 / 10, w);
+  } else if (os == OS_WINDOWS) {
+    const int s = 26;
+    drawWindowsLogo(cx - s / 2, cy - s / 2, s);
+  } else {
+    return false;
+  }
+  return true;
+}
+
+// ampm == nullptr and no logo: 24-hour layout, centred. Otherwise the digits
+// are a bit narrower and shifted left to make room on the right for the OS
+// logo (top) and "AM"/"PM" (bottom).
+static void drawBigTime(const uint8_t segs[4], const char *ampm = nullptr, int logo = OS_UNKNOWN) {
   const int dh = 78, y = 6;
-  const int dw = ampm ? 40 : 44, gap = ampm ? 6 : 8, colonGap = ampm ? 9 : 10;
-  const int x1 = ampm ? 4 : 19;
+  const bool hasLogo = logo == OS_MAC || logo == OS_WINDOWS;
+  const bool narrow = ampm || hasLogo;
+  const int dw = narrow ? 40 : 44, gap = narrow ? 6 : 8, colonGap = narrow ? 9 : 10;
+  const int x1 = narrow ? 4 : 19;
   const int x2 = x1 + dw + gap, colonX = x2 + dw + colonGap, x3 = colonX + colonGap, x4 = x3 + dw + gap;
   drawDigit(x1, y, dw, dh, segs[0]);
   drawDigit(x2, y, dw, dh, segs[1]);
@@ -170,6 +226,10 @@ static void drawBigTime(const uint8_t segs[4], const char *ampm = nullptr) {
   canvas.fillRect(colonX - 4, y + dh * 7 / 10 - 4, 9, 9, INK);
   drawDigit(x3, y, dw, dh, segs[2]);
   drawDigit(x4, y, dw, dh, segs[3]);
+  // Right-hand column: the logo sits above AM/PM (whose top is about y + 60),
+  // or in the middle of the digits' height in the 24-hour layout.
+  const int colCx = (x4 + dw + W - 2) / 2;
+  if (hasLogo) drawOsLogo(logo, colCx, ampm ? y + 28 : y + dh / 2);
   if (ampm) {
     canvas.setFont(&FreeSansBold12pt7b);
     canvas.setTextColor(INK);
@@ -240,7 +300,7 @@ static void renderClock(const struct tm &t) {
       DIGIT_SEGS[hour / 10], DIGIT_SEGS[hour % 10],
       DIGIT_SEGS[t.tm_min / 10], DIGIT_SEGS[t.tm_min % 10]};
   if (!use24h && hour < 10) segs[0] = SEG_BLANK;
-  drawBigTime(segs, use24h ? nullptr : (pm ? "PM" : "AM"));
+  drawBigTime(segs, use24h ? nullptr : (pm ? "PM" : "AM"), hostConnected ? hostOs : OS_UNKNOWN);
 
   static const char *DAYS[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
   static const char *MONTHS[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -608,6 +668,16 @@ static void handleLine(char *line) {
     if (changed || !hostConnected) {
       hostConnected = true;
       showPopup(POPUP_HOST, 0);  // the previous screen is redrawn afterwards
+    }
+  } else if (line[0] == 'O' && line[1] == ' ') {
+    const char *os = line + 2;
+    int o = strcmp(os, "mac") == 0       ? OS_MAC
+            : strcmp(os, "windows") == 0 ? OS_WINDOWS
+            : strcmp(os, "linux") == 0   ? OS_LINUX
+                                         : OS_UNKNOWN;
+    if (o != hostOs) {
+      hostOs = o;
+      forceRedraw = true;
     }
   } else if (line[0] == 'V' && line[1] == ' ') {
     char *p = line + 2, *end;

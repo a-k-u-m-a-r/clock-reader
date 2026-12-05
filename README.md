@@ -86,6 +86,8 @@ Temperature sources: Apple Silicon Macs via IOKit sensors (no sudo); Linux via `
 | clock → host | `R2CLOCK SYNC <millis>` (time request) |
 | host → clock | `T <epoch_ms> <utc_offset_s> <echo_millis> <12\|24> <interval_s>` |
 | clock → host | `R2CLOCK OK adj_ms=<correction> since_s=<seconds since last sync>` |
+| host → clock | `N <computer name>` (every 5 s; shown in the footer, doubles as a heartbeat) |
+| host → clock | `O <mac\|windows\|linux>` (with `N`; shows an Apple or Windows logo beside the time) |
 | host → clock | `PING` → `R2CLOCK PONG`, `FULL` → full refresh |
 
 The clock adds half the request/reply round trip (`now - echo_millis`) to the received time, so serial latency doesn't make it run slow.
